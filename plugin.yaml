@@ -1,0 +1,40 @@
+manifest_version: 2
+name: recruiter-tools
+version: "1.0.0"
+description: Recruiting workflow tools and skills for Hermes Agent — multi-format JD/CV ingestion (PDF/DOCX/CSV/XLSX/ZIP/OCR), local SQLite talent pool, bidirectional candidate-to-job matching, DOCX/PDF Hiring Manager Briefs, and optional Composio email/Google Workspace & treg.to LinkedIn sourcing/enrichment with built-in confirm-first spend and send gates.
+author: Tuik AI
+license: MIT
+homepage: https://github.com/Tuik-AI/hermes-recruiter-tools
+requires_hermes: ">=0.23.0"
+python_dependencies:
+  - "defusedxml>=0.7.1,<1.0"
+requires_env: []
+optional_env:
+  - OPENROUTER_API_KEY
+  - TREG_TOKEN
+  - COMPOSIO_API_KEY
+  - RECRUITER_DAILY_CAP_USD
+  - RECRUITER_MAX_CALL_COST_USD
+  - RECRUITER_ALLOWED_UPLOAD_DIRS
+  - RECRUITER_EXTRACT_MODEL
+  - RECRUITER_SCORER_MODEL
+  - RECRUITER_VISION_MODEL
+provides_tools:
+  - rc_role_manage
+  - rc_ingest_document
+  - rc_email_pull_cvs
+  - rc_match_candidates
+  - rc_linkedin_search
+  - rc_enrich_candidates
+  - rc_shortlist_manage
+  - rc_export_shortlist
+  - rc_email_outreach
+  - rc_integrations_status
+  - rc_connect_integration
+provides_hooks: []
+tags:
+  - recruiting
+  - hiring
+  - talent-sourcing
+  - cv-screening
+  - outreach
