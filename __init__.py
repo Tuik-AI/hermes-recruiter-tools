@@ -855,11 +855,28 @@ TOOL_SPECS = (
     ),
     (
         "rc_enrich_candidates",
-        "Enrich candidate LinkedIn profiles and find/verify emails and optional phone numbers (cache-first, 90s deadline, built-in confirm-first spend preview).",
+        "Enrich candidate LinkedIn profiles and find/verify emails and optional phone numbers (cache-first, 90s deadline, built-in confirm-first spend preview). Prefer use_active_list=true over passing inline candidates.",
         {
             "type": "object",
             "properties": {
-                "candidates": {"type": "array", "items": {"type": "object"}},
+                "candidates": {
+                    "type": "array",
+                    "description": "Optional explicit candidate objects. Prefer use_active_list=true for saved shortlists.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "full_name": {"type": "string", "description": "Candidate full name."},
+                            "first_name": {"type": "string"},
+                            "last_name": {"type": "string"},
+                            "current_title": {"type": "string"},
+                            "current_company": {"type": "string"},
+                            "company_domain": {"type": "string", "description": "Current employer website domain."},
+                            "linkedin_url": {"type": "string", "description": "Candidate LinkedIn profile URL (/in/...)."},
+                            "email": {"type": "string", "description": "Known email to verify, if any."},
+                            "location": {"type": "string"},
+                        },
+                    },
+                },
                 "use_active_list": {"type": "boolean"},
                 "find_email": {"type": "boolean"},
                 "find_phone": {"type": "boolean"},
