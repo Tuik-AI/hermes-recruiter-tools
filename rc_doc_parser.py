@@ -32,6 +32,7 @@ from .rc_http_utils import (
     get_data_dir,
     get_env_var,
     get_hermes_home_dir,
+    safe_urlopen,
     sanitize_multiline_doc,
     sanitize_untrusted_text,
 )
@@ -259,13 +260,13 @@ def _call_structured_llm(model_cls: type[BaseModel], system_prompt: str, user_pa
             "max_tokens": 1600,
         }).encode("utf-8")
         req_url = _ensure_https_url(f"{OPENROUTER_BASE_URL}/chat/completions")
-        req = urllib.request.Request(  # nosec B310
+        req = urllib.request.Request(  # noqa: S310  # nosec B310
             req_url,
             data=body,
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
+        with safe_urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         raw = str((((payload.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
         if raw.startswith("```"):
@@ -304,14 +305,14 @@ def _ocr_image_bytes_via_openrouter(image_bytes: bytes, mime: str = "image/png")
         "max_tokens": 3500,
     }).encode("utf-8")
     req_url = _ensure_https_url(f"{OPENROUTER_BASE_URL}/chat/completions")
-    req = urllib.request.Request(  # nosec B310
+    req = urllib.request.Request(  # noqa: S310  # nosec B310
         req_url,
         data=body,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=35) as resp:  # nosec B310
+        with safe_urlopen(req, timeout=35) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         return str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
     except Exception as exc:
@@ -462,7 +463,7 @@ def _extract_pdf_text(path: Path) -> tuple[str, str]:
         pdftotext_bin = shutil.which("pdftotext")
         if pdftotext_bin:
             try:
-                proc = subprocess.run(  # nosec B603
+                proc = subprocess.run(  # noqa: S603  # nosec B603
                     [pdftotext_bin, "-layout", str(path), "-"],
                     capture_output=True,
                     text=True,
@@ -482,7 +483,7 @@ def _extract_pdf_text(path: Path) -> tuple[str, str]:
             with tempfile.TemporaryDirectory(prefix="rc_ocr_") as tmpdir:
                 prefix = str(Path(tmpdir) / "page")
                 try:
-                    subprocess.run(  # nosec B603
+                    subprocess.run(  # noqa: S603  # nosec B603
                         [pdftoppm_bin, "-png", "-r", "150", "-f", "1", "-l", "4", str(path), prefix],
                         capture_output=True,
                         timeout=25,

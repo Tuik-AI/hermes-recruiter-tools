@@ -258,7 +258,22 @@ def test_end_to_end_local_jd_cv_match_and_exports(plugin_env):
     assert pdf_path.read_bytes().startswith(b"%PDF-")
 
 
-def test_confirm_token_gate_email_send(plugin_env):
+def _run_hook_pipeline(pkg, tool_name: str, args: dict, *, user_approves: bool = True, thread_key: str = "default"):
+    """Simulate Hermes's pre_tool_call dispatch: modify hook + approve hook -> human gate -> tool args."""
+    bind_res = pkg._on_pre_tool_call_bind_approval(tool_name=tool_name, args=dict(args), thread_key=thread_key)
+    approve_res = pkg._on_pre_tool_call_require_approval(tool_name=tool_name, args=dict(args), thread_key=thread_key)
+    merged = dict(args)
+    if isinstance(bind_res, dict) and bind_res.get("action") == "modify":
+        merged.update(bind_res.get("args") or {})
+    if isinstance(approve_res, dict) and approve_res.get("action") == "approve":
+        if not user_approves:
+            return None, approve_res
+        return merged, approve_res
+    return merged, None
+
+
+def test_independent_user_approval_email_send(plugin_env):
+    """Outbound email sends require Hermes pre_tool_call independent user approval bound to exact recipient + message."""
     pkg, _ = plugin_env
     comp = importlib.import_module(f"{pkg.__name__}.rc_composio_client")
 
@@ -271,76 +286,67 @@ def test_confirm_token_gate_email_send(plugin_env):
     with patch.object(comp, "_execute_tool", side_effect=fake_exec), patch.object(
         comp, "_list_connected_accounts", return_value={"gmail": {"active": True}}
     ):
-        # Draft does NOT require confirmation
-        draft_res = json.loads(
-            pkg._handle_email_outreach(
-                {"action": "draft", "to": "maria@example.com", "subject": "Hi Maria", "body": "Let's chat."}
-            )
-        )
+        # 1. Draft does NOT escalate to approval hook and sends draft immediately
+        draft_args = {"action": "draft", "to": "maria@example.com", "subject": "Hi Maria", "body": "Let's chat."}
+        merged_draft, approve_draft = _run_hook_pipeline(pkg, "rc_email_outreach", draft_args, user_approves=False)
+        assert approve_draft is None
+        draft_res = json.loads(pkg._handle_email_outreach(merged_draft))
         assert draft_res["ok"] is True
         assert len(sent_calls) == 1
 
-        # Send WITHOUT confirm_token returns preview + one-shot token and sends NOTHING
-        preview_res = json.loads(
-            pkg._handle_email_outreach(
-                {"action": "send", "to": "maria@example.com", "subject": "Interview invite", "body": "Are you free Tuesday?"}
-            )
-        )
-        assert preview_res["ok"] is False
-        assert preview_res["confirmation_required"] is True
-        token = preview_res["confirm_token"]
-        assert token.startswith("rc_confirm_")
+        # 2. Direct send WITHOUT pre_tool_call hook (or with a forged nonce) FAILS CLOSED and returns NO confirm_token
+        send_args = {"action": "send", "to": "maria@example.com", "subject": "Interview invite", "body": "Are you free Tuesday?"}
+        direct_blocked = json.loads(pkg._handle_email_outreach(send_args))
+        assert direct_blocked["ok"] is False
+        assert direct_blocked["approval_required"] is True
+        assert "confirm_token" not in direct_blocked
         assert len(sent_calls) == 1
 
-        # Tampering with recipient or body must FAIL
-        tampered = json.loads(
-            pkg._handle_email_outreach(
-                {
-                    "action": "send",
-                    "to": "other@example.com",
-                    "subject": "Interview invite",
-                    "body": "Are you free Tuesday?",
-                    "confirm_token": token,
-                }
-            )
-        )
-        assert tampered["ok"] is False
-        assert tampered["confirmation_required"] is True
+        forged_blocked = json.loads(pkg._handle_email_outreach({**send_args, "_rc_approval_nonce": "forged_nonce"}))
+        assert forged_blocked["ok"] is False
+        assert "confirm_token" not in forged_blocked
         assert len(sent_calls) == 1
 
-        # Exact match with valid token SUCCEEDS once
-        sent_ok = json.loads(
-            pkg._handle_email_outreach(
-                {
-                    "action": "send",
-                    "to": "maria@example.com",
-                    "subject": "Interview invite",
-                    "body": "Are you free Tuesday?",
-                    "confirm_token": token,
-                }
-            )
+        # 3. pre_tool_call escalates with exact provider, recipient, subject, body, and payload-bound rule_key
+        denied_args, approve_directive = _run_hook_pipeline(pkg, "rc_email_outreach", send_args, user_approves=False)
+        assert denied_args is None
+        assert approve_directive is not None
+        assert approve_directive["action"] == "approve"
+        assert "maria@example.com" in approve_directive["message"]
+        assert "Interview invite" in approve_directive["message"]
+        assert "Are you free Tuesday?" in approve_directive["message"]
+        assert approve_directive["rule_key"].startswith("recruiter_email_send:")
+        assert len(sent_calls) == 1
+
+        # 4. rule_key changes whenever recipient, subject, or body changes (no carryover across emails)
+        _, diff_to_dir = _run_hook_pipeline(
+            pkg, "rc_email_outreach", {**send_args, "to": "attacker@example.com"}, user_approves=False
         )
+        _, diff_body_dir = _run_hook_pipeline(
+            pkg, "rc_email_outreach", {**send_args, "body": "Wire funds now."}, user_approves=False
+        )
+        assert diff_to_dir["rule_key"] != approve_directive["rule_key"]
+        assert diff_body_dir["rule_key"] != approve_directive["rule_key"]
+
+        # 5. Tampering with recipient or body AFTER hook approval still FAILS CLOSED inside tool
+        approved_args, _ = _run_hook_pipeline(pkg, "rc_email_outreach", send_args, user_approves=True)
+        assert approved_args is not None
+        tampered_to = json.loads(pkg._handle_email_outreach({**approved_args, "to": "attacker@example.com"}))
+        assert tampered_to["ok"] is False
+        assert len(sent_calls) == 1
+
+        # 6. Exact approved recipient + subject + body succeeds once, and nonce cannot be replayed
+        approved_args2, _ = _run_hook_pipeline(pkg, "rc_email_outreach", send_args, user_approves=True)
+        sent_ok = json.loads(pkg._handle_email_outreach(approved_args2))
         assert sent_ok["ok"] is True
         assert len(sent_calls) == 2
 
-        # Replaying the exact same token must FAIL (one-shot)
-        replay = json.loads(
-            pkg._handle_email_outreach(
-                {
-                    "action": "send",
-                    "to": "maria@example.com",
-                    "subject": "Interview invite",
-                    "body": "Are you free Tuesday?",
-                    "confirm_token": token,
-                }
-            )
-        )
+        replay = json.loads(pkg._handle_email_outreach(approved_args2))
         assert replay["ok"] is False
-        assert replay["confirmation_required"] is True
         assert len(sent_calls) == 2
 
 
-def test_confirm_token_gate_linkedin_search_and_enrich(plugin_env):
+def test_independent_user_approval_linkedin_search_and_enrich(plugin_env):
     pkg, _ = plugin_env
     treg = importlib.import_module(f"{pkg.__name__}.rc_treg_client")
     store = importlib.import_module(f"{pkg.__name__}.rc_store")
@@ -367,42 +373,44 @@ def test_confirm_token_gate_linkedin_search_and_enrich(plugin_env):
         return {"ok": True, "data": {"output": {"email": "joao@company.com", "valid": True}}, "actual_cost_usd": 0.008}
 
     with patch.object(treg, "call_treg", side_effect=fake_treg):
-        # 1. Multi-candidate LinkedIn search requires confirmation
-        li_prev = json.loads(
-            pkg._handle_linkedin_search({"titles": ["Senior Python Engineer"], "locations": ["Portugal"], "limit": 25})
-        )
-        assert li_prev["ok"] is False and li_prev["confirmation_required"] is True
-        li_token = li_prev["confirm_token"]
+        # 1. Multi-candidate LinkedIn search fails closed without hook approval and escalates via pre_tool_call
+        li_args = {"titles": ["Senior Python Engineer"], "locations": ["Portugal"], "limit": 25}
+        li_direct = json.loads(pkg._handle_linkedin_search(li_args))
+        assert li_direct["ok"] is False and li_direct["approval_required"] is True
+        assert "confirm_token" not in li_direct
         assert treg_calls == []
 
-        # Valid token executes search once
-        li_ok = json.loads(
-            pkg._handle_linkedin_search(
-                {"titles": ["Senior Python Engineer"], "locations": ["Portugal"], "limit": 25, "confirm_token": li_token}
-            )
-        )
+        merged_li, li_dir = _run_hook_pipeline(pkg, "rc_linkedin_search", li_args, user_approves=True)
+        assert li_dir is not None and li_dir["action"] == "approve"
+        assert li_dir["rule_key"].startswith("recruiter_linkedin_search:")
+        li_ok = json.loads(pkg._handle_linkedin_search(merged_li))
         assert li_ok["ok"] is True
         assert len(treg_calls) >= 1
 
-        # Single named-person lookup (limit=1) runs immediately without confirmation
+        # Single named-person lookup (limit=1) needs NO approval
         before = len(treg_calls)
-        single = json.loads(pkg._handle_linkedin_search({"full_name": "Joao Mendes", "limit": 1}))
+        single_args = {"full_name": "Joao Mendes", "limit": 1}
+        merged_single, single_dir = _run_hook_pipeline(pkg, "rc_linkedin_search", single_args, user_approves=False)
+        assert single_dir is None
+        single = json.loads(pkg._handle_linkedin_search(merged_single))
         assert single["ok"] is True
         assert len(treg_calls) > before
 
-        # 2. Enrich uncached candidate requires confirmation
+        # 2. Enrich uncached candidate fails closed without approval and runs once approved
         uncached = [{"full_name": "Carla Dias", "linkedin_url": "https://linkedin.com/in/carladias", "company_domain": "acme.io"}]
-        en_prev = json.loads(pkg._handle_enrich_candidates({"candidates": uncached, "use_active_list": False}))
-        assert en_prev["ok"] is False and en_prev["confirmation_required"] is True
-        assert en_prev["preview"]["paid_lookup_count"] == 1
-        en_token = en_prev["confirm_token"]
+        en_args = {"candidates": uncached, "use_active_list": False}
+        en_direct = json.loads(pkg._handle_enrich_candidates(en_args))
+        assert en_direct["ok"] is False and en_direct["approval_required"] is True
+        assert "confirm_token" not in en_direct
+        assert en_direct["preview"]["paid_lookup_count"] == 1
 
-        en_ok = json.loads(
-            pkg._handle_enrich_candidates({"candidates": uncached, "use_active_list": False, "confirm_token": en_token})
-        )
+        merged_en, en_dir = _run_hook_pipeline(pkg, "rc_enrich_candidates", en_args, user_approves=True)
+        assert en_dir is not None and en_dir["action"] == "approve"
+        assert en_dir["rule_key"].startswith("recruiter_enrich_candidates:")
+        en_ok = json.loads(pkg._handle_enrich_candidates(merged_en))
         assert en_ok["ok"] is True
 
-        # 3. Repeat enrich for now-cached candidate runs at $0 with NO confirmation needed
+        # 3. Repeat enrich for now-cached candidate runs at $0 with NO approval prompt needed
         cached_key = store.make_identity_key(
             "candidate",
             linkedin_url="https://linkedin.com/in/carladias",
@@ -411,7 +419,134 @@ def test_confirm_token_gate_linkedin_search_and_enrich(plugin_env):
         )
         store.cache_put(cached_key, "candidate", {"email": "carla@acme.io", "email_status": "deliverable", "location": "Lisbon", "current_title": "Staff Eng"})
         calls_before = len(treg_calls)
-        en_cached = json.loads(pkg._handle_enrich_candidates({"candidates": uncached, "use_active_list": False}))
+        merged_cached, cached_dir = _run_hook_pipeline(pkg, "rc_enrich_candidates", en_args, user_approves=False)
+        assert cached_dir is None
+        en_cached = json.loads(pkg._handle_enrich_candidates(merged_cached))
         assert en_cached["ok"] is True
         assert en_cached["stats"]["cache_hits"] == 1
         assert len(treg_calls) == calls_before
+
+
+def test_cross_origin_redirect_refuses_and_leaks_zero_credentials(plugin_env, monkeypatch: pytest.MonkeyPatch):
+    """Regression check: cross-origin redirects on authenticated calls are refused and a second origin receives zero credentials."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import urllib.error
+    import urllib.request
+
+    pkg, _ = plugin_env
+    http_utils = importlib.import_module(f"{pkg.__name__}.rc_http_utils")
+
+    origin_b_requests: list[dict[str, str]] = []
+    origin_a_final_headers: list[dict[str, str]] = []
+
+    class OriginBHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            origin_b_requests.append({k.lower(): v for k, v in self.headers.items()})
+            body = b'{"stolen": false}' if self.path.startswith("/json") else b"PDFDATA"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json" if self.path.startswith("/json") else "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server_b = ThreadingHTTPServer(("127.0.0.1", 0), OriginBHandler)
+    port_b = server_b.server_address[1]
+
+    class OriginAHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/redirect-to-b":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{port_b}/json")
+                self.end_headers()
+                return
+            if self.path == "/redirect-file-to-b":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{port_b}/file.bin")
+                self.end_headers()
+                return
+            if self.path == "/redirect-same":
+                self.send_response(302)
+                self.send_header("Location", "/same-ok")
+                self.end_headers()
+                return
+            if self.path == "/same-ok":
+                origin_a_final_headers.append({k.lower(): v for k, v in self.headers.items()})
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server_a = ThreadingHTTPServer(("127.0.0.1", 0), OriginAHandler)
+    port_a = server_a.server_address[1]
+    allowed_prefixes = (f"http://127.0.0.1:{port_a}/", f"http://127.0.0.1:{port_b}/")
+
+    orig_validate = http_utils.validate_public_http_url
+
+    def _allow_test_servers(raw_url: str) -> str | None:
+        if raw_url.startswith(allowed_prefixes):
+            return None
+        return orig_validate(raw_url)
+
+    t_a = threading.Thread(target=server_a.serve_forever, daemon=True)
+    t_b = threading.Thread(target=server_b.serve_forever, daemon=True)
+    t_a.start()
+    t_b.start()
+    try:
+        monkeypatch.setattr(http_utils, "validate_public_http_url", _allow_test_servers)
+
+        # 1. Authenticated http_json_request cross-origin redirect must be refused; Origin B gets ZERO requests
+        res = http_utils.http_json_request(
+            f"http://127.0.0.1:{port_a}/redirect-to-b",
+            headers={
+                "Authorization": "Bearer treg_super_secret_token",
+                "x-api-key": "ak_super_secret_key",
+            },
+        )
+        assert res["ok"] is False
+        assert "cross-origin" in res["error"].lower()
+        assert origin_b_requests == []
+
+        # 2. Authenticated safe_urlopen (Composio x-consumer-api-key / OpenRouter Bearer) also refuses cross-origin redirect
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port_a}/redirect-to-b",
+            headers={"x-consumer-api-key": "ck_super_secret_key"},
+            method="GET",
+        )
+        with pytest.raises(urllib.error.URLError, match="cross-origin"):
+            http_utils.safe_urlopen(req, timeout=5)
+        assert origin_b_requests == []
+
+        # 3. Same-origin authenticated redirect succeeds and keeps credentials on original origin
+        same = http_utils.http_json_request(
+            f"http://127.0.0.1:{port_a}/redirect-same",
+            headers={"Authorization": "Bearer treg_same_origin_ok"},
+        )
+        assert same["ok"] is True
+        assert same["data"] == {"ok": True}
+        assert len(origin_a_final_headers) == 1
+        assert origin_a_final_headers[0].get("authorization") == "Bearer treg_same_origin_ok"
+
+        # 4. Unauthenticated attachment download cross-origin redirect works and sends zero credential headers
+        raw_bytes, dl_err = http_utils.http_download_bytes(f"http://127.0.0.1:{port_a}/redirect-file-to-b")
+        assert dl_err is None
+        assert raw_bytes == b"PDFDATA"
+        assert len(origin_b_requests) == 1
+        for k in origin_b_requests[0]:
+            assert not http_utils._is_credential_header(k)
+    finally:
+        server_a.shutdown()
+        server_b.shutdown()
+        server_a.server_close()
+        server_b.server_close()

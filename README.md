@@ -63,27 +63,27 @@ All secrets are read strictly through Hermes's profile-scoped secret store (`age
 | `RECRUITER_SCORER_MODEL` | Optional | OpenRouter model for candidate rubric scoring (default: `deepseek/deepseek-v4.1-flash-1017`). |
 | `RECRUITER_VISION_MODEL` | Optional | OpenRouter vision model for scanned PDF/image OCR (default: `google/gemini-4-hydrogen`). |
 
-## Built-In Confirm-First Safety Gates
+## Built-In Independent User Approval Gates
 
-To prevent accidental email sends or unexpected data-credit charges, three high-impact actions enforce a two-step preview + one-shot `confirm_token` handshake in code:
+To prevent accidental email sends or unexpected data-credit charges, three high-impact actions escalate through Hermes's documented `pre_tool_call` human-approval hook (`{"action": "approve", "message": ..., "rule_key": ...}`) paired with an ephemeral in-process-only approval nonce bound to the exact payload — never returning self-approvable confirmation tokens to the model:
 
-1. **Direct email sending (`rc_email_outreach(action="send")`)** — First call returns a full preview (`provider`, `to`, `subject`, `body`) and a 10-minute one-shot `confirm_token` bound by SHA-256 hash to those exact parameters. Only re-calling with the matching `confirm_token` sends the email (`action="draft"` and `action="list_drafts"` do not require confirmation).
-2. **Multi-candidate LinkedIn searches (`rc_linkedin_search`)** — First call returns the compiled search plan, estimated cost, and a one-shot `confirm_token`. Single named-person lookups (`full_name` with `limit=1`) execute directly.
-3. **Paid contact enrichment (`rc_enrich_candidates`)** — Local cache hits (`$0`) run immediately. If any candidate needs a paid `treg.to` lookup, the first call returns exact paid vs. cached counts, estimated cost, and a one-shot `confirm_token`.
+1. **Direct email sending (`rc_email_outreach(action="send")`)** — Prompts the user directly via Hermes's approval UI with the exact `provider`, `to`, `subject`, and `body`, bound via a SHA-256 `rule_key` to that exact recipient and message (`action="draft"` and `action="list_drafts"` do not require approval). Changing even one character of the recipient, subject, or body requires a fresh human approval.
+2. **Multi-candidate LinkedIn searches (`rc_linkedin_search`)** — Prompts the user directly with the compiled search plan and estimated USD cost, bound by SHA-256 `rule_key` to the exact search parameters. Single named-person lookups (`full_name` with `limit=1`) execute directly.
+3. **Paid contact enrichment (`rc_enrich_candidates`)** — Local cache hits (`$0`) run immediately. If any candidate needs a paid `treg.to` lookup, Hermes prompts the user directly with paid vs. cached counts and estimated USD cost.
 
-Tokens are single-use (consumed atomically in SQLite) and rejected if any parameter changes between preview and execution.
+In unattended, non-interactive, or standalone environments where no human approval bridge is available, these gated actions fail closed without sending emails or spending credits.
 
 ## Security, Storage & External Service Disclosures
 
 In accordance with Hermes Plugin Catalog guidelines:
 
-- **Local storage:** Stores roles, parsed candidate profiles, match scorecards, active shortlists, identity cache, spend ledger, pending confirmation tokens, unpacked uploads, email CV inbox attachments, and generated DOCX/PDF/CSV exports exclusively inside Hermes's profile-scoped plugin data directory (`<hermes-home>/plugin-data/recruiter-tools/`).
+- **Local storage:** Stores roles, parsed candidate profiles, match scorecards, active shortlists, identity cache, spend ledger, unpacked uploads, email CV inbox attachments, and generated DOCX/PDF/CSV exports exclusively inside Hermes's profile-scoped plugin data directory (`<hermes-home>/plugin-data/recruiter-tools/`).
 - **File read boundaries:** `rc_ingest_document` restricts local file reads to the plugin data directory, the active Hermes profile's cache/upload folders (`cache`, `document_cache`, `image_cache`, `audio_cache`, `uploads`), and any directories explicitly opt-in via `RECRUITER_ALLOWED_UPLOAD_DIRS`. Relative traversal (`..`), `file://` URIs, `.ssh`, and sensitive config/database filenames (`.env`, `auth.json`, `config.yaml`, `state.db`, `recruiting.db`) are always rejected. ZIP archives enforce zip-slip path containment, a 30-file limit, and a 25 MB uncompressed cap.
 - **External network calls (all optional and user-triggered):**
   - `https://openrouter.ai/api/v1` — only when `OPENROUTER_API_KEY` is configured and document extraction, OCR, or LLM scoring is invoked.
   - `https://treg.to/call/*` — only when `TREG_TOKEN` is configured and `rc_linkedin_search` or `rc_enrich_candidates` is invoked (after confirmation for paid runs).
   - `https://backend.composio.dev/api/v3` and `https://connect.composio.dev/mcp` — only when `COMPOSIO_API_KEY` is configured and email/Google Workspace tools are invoked.
-  - Attachment downloads enforce HTTPS/HTTP SSRF blocking against loopback, RFC1918 private ranges, link-local metadata IPs (`169.254.169.254`), and `.local`/`.internal` hostnames.
+  - All HTTP requests and attachment downloads enforce HTTPS/HTTP SSRF blocking against loopback, RFC1918 private ranges, link-local metadata IPs (`169.254.169.254`), and `.local`/`.internal` hostnames, and refuse cross-origin redirects on authenticated calls so API keys and tokens are never forwarded to a second origin.
 - **Optional local system binaries:** When parsing PDFs, `rc_doc_parser` optionally invokes `pdftotext` (and `pdftoppm` when scanned-PDF Vision OCR is enabled with `OPENROUTER_API_KEY`) via `subprocess.run` without a shell (`shell=False`) and with strict timeouts. If those binaries are not installed, extraction falls back cleanly.
 - **Untrusted document hardening:** Resume/JD/email text is stripped of zero-width stealth characters and common prompt-injection directives, CSV exports escape spreadsheet formula prefixes (`=`, `+`, `-`, `@`), and HTTP error outputs redact configured secrets and JWTs.
 - **No telemetry, no background daemons, no self-updating code.**

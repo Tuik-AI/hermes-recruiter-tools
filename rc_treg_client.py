@@ -28,7 +28,7 @@ from .rc_store import (
     cache_get,
     cache_put,
     check_budget_allows,
-    consume_confirmation,
+    consume_hook_approval_nonce,
     filter_unseen_candidates,
     get_active_list_for_chat,
     get_role,
@@ -39,7 +39,6 @@ from .rc_store import (
     record_spend,
     save_active_list,
     save_role_match,
-    stage_confirmation,
     upsert_candidate,
 )
 
@@ -663,6 +662,52 @@ def _linkedin_search_confirm_payload(
     return canonical, preview
 
 
+def plan_linkedin_search(
+    *,
+    role_id: str = "",
+    titles: list[str] | None = None,
+    exclude_titles: list[str] | None = None,
+    locations: list[str] | None = None,
+    keywords: str = "",
+    industries: list[str] | None = None,
+    headcount_bands: list[str] | None = None,
+    company_name: str = "",
+    company_domain: str = "",
+    posted_on_linkedin: bool = False,
+    recently_changed_jobs: bool = False,
+    include_open_to_work_posts: bool = False,
+    time_window: str = "7d",
+    full_name: str = "",
+    limit: int = 25,
+) -> tuple[dict[str, Any], dict[str, Any], str] | None:
+    """Return (canonical, preview, summary) if a LinkedIn search requires human approval, else None."""
+    role = get_role(role_id, include_raw_jd=False)
+    f = _resolve_search_filters(
+        role, titles=titles, exclude_titles=exclude_titles, locations=locations,
+        keywords=keywords, industries=industries, headcount_bands=headcount_bands,
+        company_domain=company_domain, limit=limit,
+    )
+    if bool(full_name.strip()) and f["lim"] <= 1 and not include_open_to_work_posts:
+        return None
+    canonical, preview = _linkedin_search_confirm_payload(
+        f,
+        role=role,
+        company_name=company_name,
+        posted_on_linkedin=posted_on_linkedin,
+        recently_changed_jobs=recently_changed_jobs,
+        include_open_to_work_posts=include_open_to_work_posts,
+        time_window=time_window,
+        full_name=full_name,
+    )
+    summary = (
+        f"Run paid LinkedIn candidate search (target {preview['target_count']} profiles, "
+        f"est. ${preview['estimated_cost_usd']:.4f} USD)\n"
+        f"Titles: {', '.join(preview.get('target_titles') or []) or 'any'}\n"
+        f"Locations: {', '.join(preview.get('locations') or []) or 'any'}"
+    )
+    return canonical, preview, summary
+
+
 def linkedin_candidate_search(
     *,
     role_id: str = "",
@@ -686,7 +731,7 @@ def linkedin_candidate_search(
     append: bool = False,
     limit: int = 25,
     thread_key: str = "default",
-    confirm_token: str = "",
+    _approval_nonce: str = "",
 ) -> dict[str, Any]:
     """Search LinkedIn profiles (and optional #OpenToWork posts) for candidates, score against role, and save to Talent Pool."""
     role = get_role(role_id, include_raw_jd=False)
@@ -707,11 +752,15 @@ def linkedin_candidate_search(
             time_window=time_window,
             full_name=full_name,
         )
-        if not (confirm_token or "").strip():
-            return stage_confirmation("linkedin_search", canonical, preview)
-        ok, err = consume_confirmation(confirm_token, "linkedin_search", canonical)
+        ok, err = consume_hook_approval_nonce(_approval_nonce, "linkedin_search", canonical)
         if not ok:
-            return {"ok": False, "confirmation_required": True, "error": err}
+            return {
+                "ok": False,
+                "approval_required": True,
+                "action_type": "linkedin_search",
+                "preview": preview,
+                "error": err,
+            }
     source_ep, est, res = _execute_primary_linkedin_search(
         f, company_name=company_name, full_name=full_name,
         posted_on_linkedin=posted_on_linkedin, recently_changed_jobs=recently_changed_jobs, thread_key=thread_key,
@@ -1126,6 +1175,53 @@ def _plan_paid_enrichment(
     return paid_count, cached_or_ready, skipped, keys
 
 
+def plan_enrich_candidates(
+    *,
+    candidates: list[dict[str, Any]] | None = None,
+    use_active_list: bool = True,
+    find_email: bool = True,
+    find_phone: bool = False,
+    verify_email: bool = True,
+    limit: int = 25,
+    thread_key: str = "default",
+) -> tuple[dict[str, Any], dict[str, Any], str] | None:
+    """Return (canonical, preview, summary) if paid lookups are needed, else None ($0 cached)."""
+    rows, _ = _resolve_enrichment_rows(candidates, use_active_list, limit, thread_key)
+    if not rows:
+        return None
+    paid_count, cached_or_ready, skipped, cand_keys = _plan_paid_enrichment(
+        rows, find_email=find_email, find_phone=find_phone,
+    )
+    if paid_count <= 0:
+        return None
+    per_contact = (0.01 if find_email else 0.002) + (0.03 if find_phone else 0.0)
+    est_usd = round(paid_count * per_contact, 4)
+    canonical = {
+        "candidate_keys": cand_keys,
+        "find_email": bool(find_email),
+        "find_phone": bool(find_phone),
+        "verify_email": bool(verify_email),
+        "limit": int(limit or 25),
+    }
+    preview = {
+        "action": "enrich_candidates",
+        "total_candidates": len(rows),
+        "paid_lookup_count": paid_count,
+        "cached_or_ready_count": cached_or_ready,
+        "skipped_missing_anchor_count": skipped,
+        "find_email": bool(find_email),
+        "find_phone": bool(find_phone),
+        "verify_email": bool(verify_email),
+        "estimated_cost_usd": est_usd,
+    }
+    summary = (
+        f"Run paid candidate contact enrichment ({paid_count} paid lookup(s), "
+        f"{cached_or_ready} cached, est. ${est_usd:.4f} USD; "
+        f"email={bool(find_email)}, phone={bool(find_phone)})"
+    )
+    return canonical, preview, summary
+
+
 def enrich_candidates(
     *,
     candidates: list[dict[str, Any]] | None = None,
@@ -1135,7 +1231,7 @@ def enrich_candidates(
     verify_email: bool = True,
     limit: int = 25,
     thread_key: str = "default",
-    confirm_token: str = "",
+    _approval_nonce: str = "",
 ) -> dict[str, Any]:
     """Cache-first LinkedIn profile & contact enrichment with strict 90s wall-clock deadline."""
     rows, active_role_id = _resolve_enrichment_rows(candidates, use_active_list, limit, thread_key)
@@ -1166,11 +1262,15 @@ def enrich_candidates(
             "verify_email": bool(verify_email),
             "estimated_cost_usd": est_usd,
         }
-        if not (confirm_token or "").strip():
-            return stage_confirmation("enrich_candidates", canonical, preview)
-        ok, err = consume_confirmation(confirm_token, "enrich_candidates", canonical)
+        ok, err = consume_hook_approval_nonce(_approval_nonce, "enrich_candidates", canonical)
         if not ok:
-            return {"ok": False, "confirmation_required": True, "error": err}
+            return {
+                "ok": False,
+                "approval_required": True,
+                "action_type": "enrich_candidates",
+                "preview": preview,
+                "error": err,
+            }
 
     role = get_role(active_role_id, include_raw_jd=False) if active_role_id else get_role("", include_raw_jd=False)
     stats = dict.fromkeys(_ENRICH_STAT_KEYS, 0)

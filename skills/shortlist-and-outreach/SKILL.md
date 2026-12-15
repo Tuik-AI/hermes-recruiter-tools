@@ -24,8 +24,7 @@ description: Curate candidate shortlists, track recruiting stages, export Hiring
 3. **Candidate Outreach & Screening Emails (`rc_email_outreach`):**
    - For **LinkedIn InMail / DM copy**: write concise, tailored copy directly in chat referencing the candidate's real background (no tool needed).
    - For **Gmail / Microsoft Outlook drafts (`action="draft"`)**: default to `draft` unless the user explicitly asks to send directly. Show the recipient, subject, and body clearly.
-   - For **Direct Sending (`action="send"`)**: enforced by a built-in one-shot `confirm_token` gate!
-     - Step 1: Call `rc_email_outreach(action="send", to=..., subject=..., body=...)` **without** `confirm_token` to obtain a preview and one-shot `confirm_token`.
-     - Present the exact **Provider**, **To**, **Subject**, and full **Body** to the user and ask for explicit approval.
-     - Step 2: Only after the user explicitly approves, re-run the exact same `rc_email_outreach` call with `confirm_token="<token>"`.
+   - For **Direct Sending (`action="send"`)**: gated by Hermes's independent human-approval prompt bound to the exact **Provider**, **To**, **Subject**, and full **Body**.
+     - Present the exact recipient, subject, and message to the user first; only call `rc_email_outreach(action="send", to=..., subject=..., body=...)` after the user asks to send, and let Hermes's native approval prompt collect independent user confirmation.
+     - If the approval prompt is denied or blocked, do not retry or alter the message without asking the user.
    - If the email app isn't connected yet, call `rc_connect_integration` and share the 1-click sign-in link cleanly.

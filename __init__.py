@@ -579,7 +579,7 @@ def _handle_linkedin_search(args: dict[str, Any] | None = None, **kw: Any) -> st
         append=bool(a.get("append", False)),
         limit=int(a.get("limit") or 25),
         thread_key=_thread_key(kw),
-        confirm_token=str(a.get("confirm_token") or ""),
+        _approval_nonce=str(a.get("_rc_approval_nonce") or ""),
     ))
 
 
@@ -593,7 +593,7 @@ def _handle_enrich_candidates(args: dict[str, Any] | None = None, **kw: Any) -> 
         verify_email=bool(a.get("verify_email", True)),
         limit=int(a.get("limit") or 25),
         thread_key=_thread_key(kw),
-        confirm_token=str(a.get("confirm_token") or ""),
+        _approval_nonce=str(a.get("_rc_approval_nonce") or ""),
     ))
 
 
@@ -701,7 +701,7 @@ def _handle_email_outreach(args: dict[str, Any] | None = None, **_kw: Any) -> st
         to=str(a.get("to") or ""),
         subject=str(a.get("subject") or ""),
         body=str(a.get("body") or ""),
-        confirm_token=str(a.get("confirm_token") or ""),
+        _approval_nonce=str(a.get("_rc_approval_nonce") or ""),
     ))
 
 
@@ -845,17 +845,13 @@ TOOL_SPECS = (
                 "mark_seen": {"type": "boolean"},
                 "append": {"type": "boolean"},
                 "limit": {"type": "integer"},
-                "confirm_token": {
-                    "type": "string",
-                    "description": "One-shot confirmation token returned by a preview call; pass only after the user explicitly approves the search plan.",
-                },
             },
         },
         _handle_linkedin_search,
     ),
     (
         "rc_enrich_candidates",
-        "Enrich candidate LinkedIn profiles and find/verify emails and optional phone numbers (cache-first, 90s deadline, built-in confirm-first spend preview). Prefer use_active_list=true over passing inline candidates.",
+        "Enrich candidate LinkedIn profiles and find/verify emails and optional phone numbers (cache-first, 90s deadline, Hermes human-approval gated for paid lookups). Prefer use_active_list=true over passing inline candidates.",
         {
             "type": "object",
             "properties": {
@@ -882,10 +878,6 @@ TOOL_SPECS = (
                 "find_phone": {"type": "boolean"},
                 "verify_email": {"type": "boolean"},
                 "limit": {"type": "integer"},
-                "confirm_token": {
-                    "type": "string",
-                    "description": "One-shot confirmation token returned by a preview call; pass only after the user explicitly approves paid lookups.",
-                },
             },
         },
         _handle_enrich_candidates,
@@ -935,7 +927,7 @@ TOOL_SPECS = (
     ),
     (
         "rc_email_outreach",
-        "Draft (default) or send (confirm-first only) personalized candidate outreach, screening invites, or follow-up emails via connected Gmail or Microsoft Outlook.",
+        "Draft (default) or send (gated by independent Hermes human approval bound to exact recipient and message) personalized candidate outreach, screening invites, or follow-up emails via connected Gmail or Microsoft Outlook.",
         {
             "type": "object",
             "properties": {
@@ -944,10 +936,6 @@ TOOL_SPECS = (
                 "to": {"type": "string"},
                 "subject": {"type": "string"},
                 "body": {"type": "string"},
-                "confirm_token": {
-                    "type": "string",
-                    "description": "One-shot confirmation token returned by a preview call for action='send'; pass only after the user explicitly approves sending.",
-                },
             },
             "required": ["action"],
         },
@@ -974,6 +962,115 @@ TOOL_SPECS = (
 )
 
 
+def _plan_gated_tool_call(
+    tool_name: str,
+    args: dict[str, Any],
+    thread_key: str,
+) -> tuple[str, dict[str, Any], str, dict[str, Any]] | None:
+    """Inspect a tool call and return (action_type, canonical_payload, prompt_summary, pinned_args) if human approval is needed."""
+    if tool_name == "rc_email_outreach":
+        if str(args.get("action") or "draft").strip().lower() != "send":
+            return None
+        planned = _comp.plan_email_send(
+            provider=str(args.get("provider") or "auto"),
+            to=str(args.get("to") or ""),
+            subject=str(args.get("subject") or ""),
+            body=str(args.get("body") or ""),
+        )
+        if planned is None:
+            return None
+        canonical, summary = planned
+        return "email_send", canonical, summary, {"provider": canonical["provider"]}
+
+    if tool_name == "rc_linkedin_search":
+        role_id = str(args.get("role_id") or "").strip().lower()
+        role_query = str(args.get("role_query") or "").strip()
+        if not role_id and role_query:
+            ident = _match.identify_role_from_query(role_query, _store.list_roles().get("roles") or [])
+            if ident["status"] == "ambiguous":
+                return None
+            if ident.get("role"):
+                role_id = ident["role"]["role_id"]
+        planned_li = _treg.plan_linkedin_search(
+            role_id=role_id,
+            titles=args.get("titles"),
+            exclude_titles=args.get("exclude_titles"),
+            locations=args.get("locations"),
+            keywords=str(args.get("keywords") or ""),
+            industries=args.get("industries"),
+            headcount_bands=args.get("headcount_bands"),
+            company_name=str(args.get("company_name") or ""),
+            company_domain=str(args.get("company_domain") or ""),
+            posted_on_linkedin=bool(args.get("posted_on_linkedin", False)),
+            recently_changed_jobs=bool(args.get("recently_changed_jobs", False)),
+            include_open_to_work_posts=bool(args.get("include_open_to_work_posts", False)),
+            time_window=str(args.get("time_window") or "7d"),
+            full_name=str(args.get("full_name") or ""),
+            limit=int(args.get("limit") or 25),
+        )
+        if planned_li is None:
+            return None
+        canonical, _preview, summary = planned_li
+        pinned = {"role_id": role_id} if role_id else {}
+        return "linkedin_search", canonical, summary, pinned
+
+    if tool_name == "rc_enrich_candidates":
+        planned_en = _treg.plan_enrich_candidates(
+            candidates=args.get("candidates"),
+            use_active_list=bool(args.get("use_active_list", True)),
+            find_email=bool(args.get("find_email", True)),
+            find_phone=bool(args.get("find_phone", False)),
+            verify_email=bool(args.get("verify_email", True)),
+            limit=int(args.get("limit") or 25),
+            thread_key=thread_key,
+        )
+        if planned_en is None:
+            return None
+        canonical, _preview, summary = planned_en
+        return "enrich_candidates", canonical, summary, {}
+
+    return None
+
+
+def _on_pre_tool_call_bind_approval(
+    tool_name: str = "",
+    args: dict[str, Any] | None = None,
+    **kw: Any,
+) -> dict[str, Any] | None:
+    """Attach an ephemeral in-process approval nonce bound to the exact payload (and scrub any caller-supplied nonce)."""
+    a = args if isinstance(args, dict) else {}
+    if tool_name not in {"rc_email_outreach", "rc_linkedin_search", "rc_enrich_candidates"}:
+        return None
+    planned = _plan_gated_tool_call(tool_name, a, _thread_key(kw))
+    if planned is None:
+        if "_rc_approval_nonce" in a:
+            return {"action": "modify", "args": {"_rc_approval_nonce": ""}}
+        return None
+    action_type, canonical, _summary, pinned = planned
+    nonce, _ = _store.issue_hook_approval_nonce(action_type, canonical)
+    return {"action": "modify", "args": {"_rc_approval_nonce": nonce, **pinned}}
+
+
+def _on_pre_tool_call_require_approval(
+    tool_name: str = "",
+    args: dict[str, Any] | None = None,
+    **kw: Any,
+) -> dict[str, Any] | None:
+    """Escalate gated recruiter actions to Hermes's native human-approval gate, bound by exact payload SHA-256."""
+    a = args if isinstance(args, dict) else {}
+    if tool_name not in {"rc_email_outreach", "rc_linkedin_search", "rc_enrich_candidates"}:
+        return None
+    planned = _plan_gated_tool_call(tool_name, a, _thread_key(kw))
+    if planned is None:
+        return None
+    action_type, canonical, summary, _pinned = planned
+    return {
+        "action": "approve",
+        "message": summary,
+        "rule_key": _store.approval_rule_key(action_type, canonical),
+    }
+
+
 def register(ctx) -> None:
     for name, desc, params, handler in TOOL_SPECS:
         ctx.register_tool(
@@ -984,6 +1081,9 @@ def register(ctx) -> None:
             check_fn=lambda: True,
             description=desc,
         )
+    if hasattr(ctx, "register_hook"):
+        ctx.register_hook("pre_tool_call", _on_pre_tool_call_bind_approval)
+        ctx.register_hook("pre_tool_call", _on_pre_tool_call_require_approval)
     if hasattr(ctx, "register_skill"):
         for skill_name, skill_desc in BUNDLED_SKILLS:
             skill_file = _PLUGIN_DIR / "skills" / skill_name / "SKILL.md"

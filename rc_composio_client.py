@@ -34,15 +34,15 @@ from .rc_http_utils import (
     http_download_bytes,
     http_json_request,
     redact_secrets,
+    safe_urlopen,
     sanitize_untrusted_text,
 )
 from .rc_store import (
-    consume_confirmation,
+    consume_hook_approval_nonce,
     get_active_list_for_chat,
     get_role,
     is_email_message_seen,
     mark_email_message_seen,
-    stage_confirmation,
     upsert_candidate,
 )
 
@@ -186,7 +186,7 @@ def _mcp_call(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         "method": "tools/call",
         "params": {"name": tool_name, "arguments": arguments},
     }).encode("utf-8")
-    req = urllib.request.Request(  # nosec B310
+    req = urllib.request.Request(  # noqa: S310  # nosec B310
         COMPOSIO_CONNECT_MCP_URL,
         data=body,
         headers={
@@ -197,7 +197,7 @@ def _mcp_call(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310
+        with safe_urlopen(req, timeout=30) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
         return _parse_mcp_envelope(_parse_mcp_sse_json(raw))
     except urllib.error.HTTPError as exc:
@@ -734,6 +734,42 @@ def email_pull_cvs(
 
 # ── Email Outreach (Draft Default + Confirm-First Direct Send) ───────────────────────────────
 
+def resolve_email_provider(provider: str = "auto") -> str:
+    prov = _normalize_toolkit(provider)
+    if prov in ("", "auto"):
+        accts = _list_connected_accounts()
+        if accts.get("gmail", {}).get("active"):
+            return "gmail"
+        if accts.get("outlook", {}).get("active"):
+            return "outlook"
+        return "gmail"
+    return prov
+
+
+def plan_email_send(
+    *,
+    provider: str = "auto",
+    to: str = "",
+    subject: str = "",
+    body: str = "",
+) -> tuple[dict[str, Any], str] | None:
+    """Build canonical payload and human approval prompt for an outbound email send."""
+    prov = resolve_email_provider(provider)
+    to_clean = to.strip()
+    subject_clean = subject.strip()
+    body_clean = body.strip()
+    if prov not in {"gmail", "outlook"} or not to_clean or not subject_clean or not body_clean:
+        return None
+    canonical = {"provider": prov, "to": to_clean, "subject": subject_clean, "body": body_clean}
+    summary = (
+        f"Send email via {prov}\n"
+        f"To: {to_clean}\n"
+        f"Subject: {subject_clean}\n"
+        f"Body:\n{body_clean}"
+    )
+    return canonical, summary
+
+
 def email_outreach(
     *,
     provider: str = "auto",
@@ -741,18 +777,10 @@ def email_outreach(
     to: str = "",
     subject: str = "",
     body: str = "",
-    confirm_token: str = "",
+    _approval_nonce: str = "",
 ) -> dict[str, Any]:
     act = (action or "draft").strip().lower()
-    prov = _normalize_toolkit(provider)
-    if prov in ("", "auto"):
-        accts = _list_connected_accounts()
-        if accts.get("gmail", {}).get("active"):
-            prov = "gmail"
-        elif accts.get("outlook", {}).get("active"):
-            prov = "outlook"
-        else:
-            prov = "gmail"
+    prov = resolve_email_provider(provider)
     if prov not in {"gmail", "outlook"}:
         return {"ok": False, "error": "Supported email providers: gmail, outlook."}
 
@@ -774,12 +802,15 @@ def email_outreach(
 
     if act == "send":
         canonical = {"provider": prov, "to": to_clean, "subject": subject_clean, "body": body_clean}
-        preview = {"action": "send_email", **canonical}
-        if not (confirm_token or "").strip():
-            return stage_confirmation("email_send", canonical, preview)
-        ok, err = consume_confirmation(confirm_token, "email_send", canonical)
+        ok, err = consume_hook_approval_nonce(_approval_nonce, "email_send", canonical)
         if not ok:
-            return {"ok": False, "confirmation_required": True, "error": err}
+            return {
+                "ok": False,
+                "approval_required": True,
+                "action_type": "email_send",
+                "preview": {"action": "send_email", **canonical},
+                "error": err,
+            }
         if prov == "gmail":
             return _execute_tool("gmail", ["GMAIL_SEND_EMAIL"], {"recipient_email": to_clean, "subject": subject_clean, "body": body_clean})
         return _execute_tool("outlook", ["OUTLOOK_SEND_EMAIL"], {"to_email": to_clean, "subject": subject_clean, "body": body_clean})

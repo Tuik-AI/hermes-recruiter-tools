@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 PLUGIN_NAME = "recruiter-tools"
 
@@ -255,15 +255,61 @@ def validate_public_http_url(raw_url: str) -> str | None:
     return None
 
 
+_CREDENTIAL_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "x-treg-token",
+    "api-key",
+    "apikey",
+})
+
+
+def _is_credential_header(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return low in _CREDENTIAL_HEADERS or low.endswith(("-api-key", "-token", "-secret", "-auth"))
+
+
+def _url_origin(raw_url: str) -> tuple[str, str, int]:
+    parsed = urlparse((raw_url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def _strip_credential_headers(req: urllib.request.Request) -> None:
+    for hdr_dict in (req.headers, req.unredirected_hdrs):
+        for key in [k for k in hdr_dict if _is_credential_header(k)]:
+            del hdr_dict[key]
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        url_err = validate_public_http_url(newurl)
+        resolved_url = urljoin(req.full_url, newurl)
+        url_err = validate_public_http_url(resolved_url)
         if url_err:
             raise urllib.error.URLError(f"Refused redirect: {url_err}")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        cross_origin = _url_origin(req.full_url) != _url_origin(resolved_url)
+        has_credentials = any(_is_credential_header(k) for k, _ in req.header_items())
+        if cross_origin and has_credentials:
+            raise urllib.error.URLError("Refused cross-origin redirect on authenticated request.")
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        if new_req is not None and cross_origin:
+            _strip_credential_headers(new_req)
+        return new_req
 
 
 _SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def safe_urlopen(req: urllib.request.Request, *, timeout: int = 30):
+    """Open an HTTP(S) request through _SAFE_OPENER with SSRF and cross-origin redirect protection."""
+    url_err = validate_public_http_url(req.full_url)
+    if url_err:
+        raise urllib.error.URLError(f"Refused request: {url_err}")
+    return _SAFE_OPENER.open(req, timeout=timeout)  # noqa: S310  # nosec B310
 
 
 def http_json_request(
@@ -287,9 +333,9 @@ def http_json_request(
         data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
 
-    req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method.upper())  # nosec B310
+    req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method.upper())  # noqa: S310  # nosec B310
     try:
-        with _SAFE_OPENER.open(req, timeout=timeout) as resp:  # nosec B310
+        with _SAFE_OPENER.open(req, timeout=timeout) as resp:  # noqa: S310  # nosec B310
             status = getattr(resp, "status", 200)
             raw = resp.read().decode("utf-8", errors="replace")
             parsed = json.loads(raw) if raw.strip() else {}
@@ -335,9 +381,9 @@ def http_download_bytes(
     req_headers = {"User-Agent": "RecruiterAgent/1.0"}
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, headers=req_headers, method="GET")  # nosec B310
+    req = urllib.request.Request(url, headers=req_headers, method="GET")  # noqa: S310  # nosec B310
     try:
-        with _SAFE_OPENER.open(req, timeout=timeout) as resp:  # nosec B310
+        with _SAFE_OPENER.open(req, timeout=timeout) as resp:  # noqa: S310  # nosec B310
             chunks: list[bytes] = []
             total = 0
             while True:

@@ -1,6 +1,6 @@
 manifest_version: 2
 name: recruiter-tools
-version: "1.0.0"
+version: "1.0.1"
 description: Recruiting workflow tools and skills for Hermes Agent — multi-format JD/CV ingestion (PDF/DOCX/CSV/XLSX/ZIP/OCR), local SQLite talent pool, bidirectional candidate-to-job matching, DOCX/PDF Hiring Manager Briefs, and optional Composio email/Google Workspace & treg.to LinkedIn sourcing/enrichment with built-in confirm-first spend and send gates.
 author: Tuik AI
 license: MIT
@@ -31,7 +31,8 @@ provides_tools:
   - rc_email_outreach
   - rc_integrations_status
   - rc_connect_integration
-provides_hooks: []
+provides_hooks:
+  - pre_tool_call
 tags:
   - recruiting
   - hiring

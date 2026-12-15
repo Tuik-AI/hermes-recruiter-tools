@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
-from .rc_http_utils import get_env_var, sanitize_untrusted_text
+from .rc_http_utils import get_env_var, safe_urlopen, sanitize_untrusted_text
 
 logger = logging.getLogger("recruiter_tools.match_engine")
 
@@ -152,13 +152,13 @@ def _call_structured_llm(model_cls: type[BaseModel], system_prompt: str, user_pa
         url = f"{OPENROUTER_BASE_URL}/chat/completions"
         if urlparse(url).scheme.lower() != "https":
             raise ValueError(f"Unsupported URL scheme: {url!r}")
-        req = urllib.request.Request(  # nosec B310
+        req = urllib.request.Request(  # noqa: S310  # nosec B310
             url,
             data=body,
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
+        with safe_urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         raw = str((((payload.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
         if raw.startswith("```"):

@@ -11,12 +11,14 @@ Stores:
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,8 +31,6 @@ from .rc_http_utils import (
     sanitize_multiline_doc,
     sanitize_untrusted_text,
 )
-
-CONFIRM_TOKEN_TTL_SEC = 600
 
 MAX_OPEN_ROLES = 25
 MAX_LEARNINGS = 12
@@ -234,15 +234,6 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             estimated_usd REAL NOT NULL DEFAULT 0.0,
             actual_usd REAL NOT NULL DEFAULT 0.0,
             thread_key TEXT DEFAULT '',
-            created_at REAL NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS pending_confirmations (
-            token TEXT PRIMARY KEY,
-            action_type TEXT NOT NULL,
-            payload_hash TEXT NOT NULL,
-            preview_json TEXT NOT NULL,
-            expires_at REAL NOT NULL,
             created_at REAL NOT NULL
         );
         """
@@ -1112,14 +1103,12 @@ def resolve_chat_id_for_thread(thread_key: str) -> str:
     tkey = (thread_key or "").strip()
     if not tkey or tkey == "default" or os.environ.get("RECRUITER_DB_PATH", "").strip():
         return ""
-    try:
+    with contextlib.suppress(Exception):
         from gateway.session_context import get_session_env
 
         cid = str(get_session_env("HERMES_SESSION_CHAT_ID", "") or "").strip()
         if cid and not cid.startswith("local-"):
             return cid
-    except Exception:
-        pass
     return ""
 
 
@@ -1513,74 +1502,69 @@ def record_spend(endpoint: str, *, estimated_usd: float = 0.0, actual_usd: float
 
 # ── Built-in One-Shot Preview / Confirmation Tokens ──────────────────────────────────────────
 
-def _confirmation_payload_hash(action_type: str, canonical_payload: dict[str, Any]) -> str:
+_HOOK_GRANT_LOCK = threading.Lock()
+_HOOK_GRANTS: dict[str, tuple[str, str, float]] = {}
+_HOOK_GRANT_TTL_SEC = 300.0
+_HOOK_GRANT_MAX_ENTRIES = 256
+
+
+def action_payload_hash(action_type: str, canonical_payload: dict[str, Any]) -> str:
+    """Deterministic SHA-256 digest binding an approval to exact action parameters."""
     blob = json.dumps({"action_type": action_type, "payload": canonical_payload}, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def stage_confirmation(
+def approval_rule_key(action_type: str, canonical_payload: dict[str, Any]) -> str:
+    """Return a Hermes pre_tool_call approval rule_key bound to the exact action payload."""
+    digest = action_payload_hash(action_type, canonical_payload)
+    return f"recruiter_{action_type}:{digest[:24]}"
+
+
+def issue_hook_approval_nonce(
     action_type: str,
     canonical_payload: dict[str, Any],
-    preview: dict[str, Any],
     *,
-    ttl_sec: int = CONFIRM_TOKEN_TTL_SEC,
-) -> dict[str, Any]:
-    """Create a one-shot confirmation token bound to exact action parameters."""
-    now = time.time()
-    ttl = max(60, int(ttl_sec or CONFIRM_TOKEN_TTL_SEC))
-    token = f"rc_confirm_{secrets.token_hex(8)}"
-    payload_hash = _confirmation_payload_hash(action_type, canonical_payload)
-    with _connect() as conn:
-        conn.execute("DELETE FROM pending_confirmations WHERE expires_at < ?", (now,))
-        conn.execute(
-            """
-            INSERT INTO pending_confirmations (token, action_type, payload_hash, preview_json, expires_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (token, action_type, payload_hash, json.dumps(preview, ensure_ascii=False), now + ttl, now),
-        )
-        conn.commit()
-    return {
-        "ok": False,
-        "confirmation_required": True,
-        "action_type": action_type,
-        "confirm_token": token,
-        "expires_in_seconds": ttl,
-        "preview": preview,
-        "instructions": (
-            "Show this preview to the user and ask for explicit approval before proceeding. "
-            "After the user approves, re-run this exact tool call with confirm_token set to the token above."
-        ),
-    }
+    ttl_sec: float = _HOOK_GRANT_TTL_SEC,
+) -> tuple[str, str]:
+    """Issue a one-shot in-process nonce bound to an exact payload for pre_tool_call -> tool handoff.
+
+    This nonce lives solely in process memory, is injected via Hermes's pre_tool_call 'modify'
+    directive alongside an 'approve' directive, and is NEVER returned to the model.
+    """
+    now = time.monotonic()
+    digest = action_payload_hash(action_type, canonical_payload)
+    nonce = secrets.token_hex(16)
+    with _HOOK_GRANT_LOCK:
+        expired = [k for k, (_, _, exp) in _HOOK_GRANTS.items() if exp < now]
+        for k in expired:
+            _HOOK_GRANTS.pop(k, None)
+        while len(_HOOK_GRANTS) >= _HOOK_GRANT_MAX_ENTRIES:
+            _HOOK_GRANTS.pop(next(iter(_HOOK_GRANTS)))
+        _HOOK_GRANTS[nonce] = (action_type, digest, now + max(10.0, float(ttl_sec)))
+    return nonce, digest
 
 
-def consume_confirmation(
-    token: str,
+def consume_hook_approval_nonce(
+    nonce: str,
     action_type: str,
     canonical_payload: dict[str, Any],
 ) -> tuple[bool, str]:
-    """Atomically verify and consume a staged one-shot confirmation token."""
-    tok = (token or "").strip()
+    """Atomically verify and consume an in-process pre_tool_call approval nonce (fail-closed)."""
+    tok = (nonce or "").strip()
     if not tok:
-        return False, "Missing confirm_token."
-    expected_hash = _confirmation_payload_hash(action_type, canonical_payload)
-    now = time.time()
-    with _connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            "SELECT action_type, payload_hash, expires_at FROM pending_confirmations WHERE token = ?",
-            (tok,),
-        ).fetchone()
-        if not row:
-            conn.commit()
-            return False, "Invalid or already used confirm_token. Run without confirm_token first to generate a fresh preview."
-        if float(row["expires_at"]) < now:
-            conn.execute("DELETE FROM pending_confirmations WHERE token = ?", (tok,))
-            conn.commit()
-            return False, "That confirm_token expired. Run without confirm_token first to generate a fresh preview."
-        if str(row["action_type"]) != action_type or str(row["payload_hash"]) != expected_hash:
-            conn.commit()
-            return False, "Action parameters changed since preview — confirm_token does not match. Run without confirm_token to preview the updated action."
-        conn.execute("DELETE FROM pending_confirmations WHERE token = ?", (tok,))
-        conn.commit()
+        return (
+            False,
+            "BLOCKED: independent user approval via Hermes pre_tool_call approval gate is required before executing this action.",
+        )
+    expected_digest = action_payload_hash(action_type, canonical_payload)
+    now = time.monotonic()
+    with _HOOK_GRANT_LOCK:
+        entry = _HOOK_GRANTS.pop(tok, None)
+    if entry is None:
+        return False, "BLOCKED: missing, invalid, or already-used user approval for this action."
+    grant_type, grant_digest, expires_at = entry
+    if expires_at < now:
+        return False, "BLOCKED: user approval expired before execution."
+    if grant_type != action_type or grant_digest != expected_digest:
+        return False, "BLOCKED: action parameters do not match the user-approved recipient or payload."
     return True, ""
