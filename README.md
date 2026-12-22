@@ -74,7 +74,7 @@ Or install directly from GitHub:
 hermes plugins install https://github.com/Tuik-AI/hermes-recruiter-tools
 ```
 
-Requires Hermes Agent `>=0.23.0`. Installs cleanly with only one tiny XML helper (`defusedxml`).
+Requires Hermes Agent `>=0.23.0`. Installs cleanly with one small file-reading helper (`defusedxml`).
 
 ---
 
@@ -130,8 +130,8 @@ In accordance with Hermes Plugin Catalog guidelines:
   - `composio.dev`: only when `COMPOSIO_API_KEY` is set and you connect or use Gmail, Outlook, or Google Workspace.
   - All web requests block internal/private network addresses and refuse redirecting credentials to a different website.
 - **Local PDF helpers:** When reading PDFs, the plugin uses `pdftotext` (and `pdftoppm` for scanned PDFs when OpenRouter is enabled) directly if installed on your system, with strict timeouts, and falls back cleanly if they are not present.
-- **Content protection:** Incoming resumes, job descriptions, and emails are cleaned of hidden prompt-override text, CSV exports neutralize spreadsheet formulas, and error messages hide configured keys.
-- **No tracking, no background daemons, no self-updating.**
+- **Content protection:** Incoming resumes, job descriptions, and emails are cleaned of hidden instructions, CSV exports neutralize spreadsheet formulas, and error messages hide saved keys.
+- **No tracking, no background services, no self-updating.**
 
 ---
 
